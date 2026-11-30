@@ -56,13 +56,18 @@ jobs:
           mkdir -p app/src/main
           cat > app/src/main/AndroidManifest.xml <<'MKEOF'
           <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
 
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.WAKE_LOCK" />
               <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+              <uses-permission
+                  android:name="android.permission.PACKAGE_USAGE_STATS"
+                  tools:ignore="ProtectedPermissions" />
 
               <queries>
                   <package android:name="com.emrecanyardimci.muteahhitpatronu.android" />
@@ -110,12 +115,9 @@ jobs:
 
           public class MainActivity extends Activity {
 
-              private static final int[] OPTIONS = {1, 3, 5, 10};
-
               private SharedPreferences sp;
               private TextView status;
               private Button toggle;
-              private Button interval;
               private Button screen;
 
               private int dp(int v) {
@@ -159,17 +161,6 @@ jobs:
                   toggle = button("", v -> onToggle());
                   root.addView(toggle);
 
-                  interval = button("", v -> {
-                      int cur = sp.getInt("min", 5);
-                      int next = OPTIONS[0];
-                      for (int i = 0; i < OPTIONS.length; i++) {
-                          if (OPTIONS[i] == cur) next = OPTIONS[(i + 1) % OPTIONS.length];
-                      }
-                      sp.edit().putInt("min", next).apply();
-                      refresh();
-                  });
-                  root.addView(interval);
-
                   screen = button("", v -> {
                       sp.edit().putBoolean("screen", !sp.getBoolean("screen", true)).apply();
                       refresh();
@@ -180,7 +171,10 @@ jobs:
                           Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                           Uri.parse("package:" + getPackageName())))));
 
-                  root.addView(button("2) Pil kısıtlamasını kaldır", v -> startActivity(new Intent(
+                  root.addView(button("2) Kullanım erişimini ver (oyun öndeyken dokunmasın)", v -> startActivity(new Intent(
+                          Settings.ACTION_USAGE_ACCESS_SETTINGS))));
+
+                  root.addView(button("3) Pil kısıtlamasını kaldır", v -> startActivity(new Intent(
                           Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                           Uri.parse("package:" + getPackageName())))));
 
@@ -203,9 +197,9 @@ jobs:
                           return;
                       }
                       startForegroundService(new Intent(this, KeepAliveService.class));
-                      KeepAliveService.running = true;
                   }
                   refresh();
+                  status.postDelayed(this::refresh, 700);
               }
 
               @Override
@@ -223,10 +217,10 @@ jobs:
                   status.setText("Durum: " + (KeepAliveService.running ? "ÇALIŞIYOR" : "KAPALI")
                           + "\nOyun: " + (gameOk ? "bulundu" : "yüklü değil")
                           + "\nÜstte gösterme izni: " + (overlayOk ? "var" : "YOK (gerekli)")
+                          + "\nKullanım erişimi: " + (KeepAliveService.hasUsageAccess(this) ? "var" : "YOK (gerekli)")
                           + "\nPil kısıtlaması: " + (batteryOk ? "kaldırıldı" : "açık (kaldırman iyi olur)"));
 
                   toggle.setText(KeepAliveService.running ? "Durdur" : "Başlat ve oyunu açık tut");
-                  interval.setText("Oyunu öne getirme aralığı: " + sp.getInt("min", 5) + " dk (değiştirmek için dokun)");
                   screen.setText("Ekran açık kalsın: " + (sp.getBoolean("screen", true) ? "AÇIK" : "KAPALI"));
               }
           }
@@ -235,11 +229,14 @@ jobs:
           cat > app/src/main/java/com/awons/mutekeeper/KeepAliveService.java <<'MKEOF'
           package com.awons.mutekeeper;
 
+          import android.app.AppOpsManager;
           import android.app.Notification;
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
           import android.app.PendingIntent;
           import android.app.Service;
+          import android.app.usage.UsageEvents;
+          import android.app.usage.UsageStatsManager;
           import android.content.Context;
           import android.content.Intent;
           import android.content.SharedPreferences;
@@ -248,6 +245,8 @@ jobs:
           import android.os.IBinder;
           import android.os.Looper;
           import android.os.PowerManager;
+          import android.os.Process;
+          import android.os.SystemClock;
           import android.provider.Settings;
           import android.view.Gravity;
           import android.view.View;
@@ -259,20 +258,38 @@ jobs:
               public static volatile boolean running = false;
 
               private static final String CHANNEL = "keep";
+              private static final long CHECK_MS = 15000L;
+              private static final long MIN_GAP_MS = 45000L;
 
               private Handler handler;
               private PowerManager.WakeLock wakeLock;
               private WindowManager windowManager;
               private View overlay;
+              private long lastLaunch = 0;
+              private boolean loopStarted = false;
 
               private final Runnable tick = new Runnable() {
                   @Override
                   public void run() {
-                      launchGame();
-                      updateOverlay();
-                      handler.postDelayed(this, intervalMs());
+                      try {
+                          if (!hasUsageAccess(KeepAliveService.this)) {
+                              if (lastLaunch == 0) launchGame();
+                          } else if (!isGameForeground()) {
+                              launchGame();
+                          }
+                          updateOverlay();
+                      } catch (Exception ignored) {
+                      }
+                      handler.postDelayed(this, CHECK_MS);
                   }
               };
+
+              public static boolean hasUsageAccess(Context c) {
+                  AppOpsManager ops = (AppOpsManager) c.getSystemService(Context.APP_OPS_SERVICE);
+                  int mode = ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS,
+                          Process.myUid(), c.getPackageName());
+                  return mode == AppOpsManager.MODE_ALLOWED;
+              }
 
               @Override
               public void onCreate() {
@@ -299,8 +316,10 @@ jobs:
                           .build();
                   startForeground(1, n);
 
-                  if (!running) {
-                      running = true;
+                  running = true;
+                  if (!loopStarted) {
+                      loopStarted = true;
+                      lastLaunch = 0;
                       PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
                       wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mutekeeper:wl");
                       wakeLock.acquire();
@@ -309,12 +328,29 @@ jobs:
                   return START_STICKY;
               }
 
-              private long intervalMs() {
-                  SharedPreferences sp = getSharedPreferences("k", MODE_PRIVATE);
-                  return sp.getInt("min", 5) * 60000L;
+              private boolean isGameForeground() {
+                  UsageStatsManager usm = (UsageStatsManager) getSystemService(Context.USAGE_STATS_SERVICE);
+                  long end = System.currentTimeMillis();
+                  UsageEvents events = usm.queryEvents(end - 24L * 3600000L, end);
+                  UsageEvents.Event e = new UsageEvents.Event();
+                  String fg = null;
+                  while (events.hasNextEvent()) {
+                      events.getNextEvent(e);
+                      int t = e.getEventType();
+                      String p = e.getPackageName();
+                      if (t == UsageEvents.Event.ACTIVITY_RESUMED) {
+                          fg = p;
+                      } else if (t == UsageEvents.Event.ACTIVITY_PAUSED && p != null && p.equals(fg)) {
+                          fg = null;
+                      }
+                  }
+                  return GAME.equals(fg);
               }
 
               private void launchGame() {
+                  long now = SystemClock.elapsedRealtime();
+                  if (lastLaunch != 0 && now - lastLaunch < MIN_GAP_MS) return;
+                  lastLaunch = now;
                   try {
                       Intent i = getPackageManager().getLaunchIntentForPackage(GAME);
                       if (i != null) {
@@ -352,6 +388,7 @@ jobs:
               @Override
               public void onDestroy() {
                   running = false;
+                  loopStarted = false;
                   handler.removeCallbacks(tick);
                   try {
                       if (overlay != null) windowManager.removeView(overlay);
@@ -380,4 +417,3 @@ jobs:
         with:
           name: MuteKeeper-apk
           path: app/build/outputs/apk/debug/app-debug.apk
-          
